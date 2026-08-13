@@ -1,0 +1,77 @@
+# Apply all available updates to RHEL servers
+---
+- name: Patch RHEL servers
+  # Specifies which group of target machines in your inventory this play runs against
+  hosts: patch_targets
+  # Runs all tasks in this play with elevated privileges (sudo/root)
+  become: true
+  # Rolling execution batch size: limits execution to 25% of hosts at a time to maintain service availability
+  serial: "25%"  # Patch 25% of servers at a time
+
+  # Contains the sequential list of actions Ansible will perform on each target host
+  tasks:
+    # Task 1: Name describing the step that checks for updates
+    - name: Check for available updates
+      # Uses the official built-in DNF module (package manager for RHEL/Fedora)
+      ansible.builtin.dnf:
+        # Queries DNF for a list of available package updates without installing them
+        list: updates
+      # Captures the module's output into a variable named 'available_updates'
+      register: available_updates
+
+    # Task 2: Name describing the debug output step
+    - name: Display update count
+      # Uses the built-in debug module to print custom messages to the terminal
+      ansible.builtin.debug:
+        # Evaluates the length of the 'results' array inside 'available_updates' and prints the count
+        msg: "{{ available_updates.results | length }} updates available"
+
+    # Task 3: Name describing the package upgrade step
+    - name: Apply all updates
+      # Calls the DNF package manager module again to apply packages
+      ansible.builtin.dnf:
+        # Target wildcard '*' means apply updates across all installed packages
+        name: "*"
+        # Ensures all packages are upgraded to their latest available versions
+        state: latest
+        # Controls whether to restrict updates to security patches (set to false to upgrade all packages)
+        security: false  # Set to true for security-only patches
+      # Saves the execution output and status of the update command into 'patch_result'
+      register: patch_result
+
+    # Task 4: Name describing the reboot check step
+    - name: Check if reboot is required
+      # Runs the native shell command 'needs-restarting -r' (checks if core library/kernel updates need a restart)
+      ansible.builtin.command: needs-restarting -r
+      # Saves the exit code and output of the command into 'reboot_check'
+      register: reboot_check
+      # Overrides Ansible's error handling: exit code 0 (no reboot needed) and 1 (reboot needed) are both treated as success
+      failed_when: reboot_check.rc not in [0, 1]
+      # Instructs Ansible to report "changed" state only when exit code is 1 (reboot is required)
+      changed_when: reboot_check.rc == 1
+
+    # Task 5: Name describing the reboot action step
+    - name: Reboot if required
+      # Uses Ansible's reboot module to handle restarting the system and waiting for it to come back online
+      ansible.builtin.reboot:
+        # Maximum time in seconds (10 minutes) Ansible will wait for the machine to finish rebooting and respond to SSH
+        reboot_timeout: 600
+        # Broadcast message written to wall/logs explaining why the system is restarting
+        msg: "Rebooting for patching"
+      # Condition: only executes this reboot task if 'needs-restarting' returned exit code 1
+      when: reboot_check.rc == 1
+
+    # Task 6: Name describing the post-reboot health check
+    - name: Verify system is healthy after reboot
+      # Checks systemd state; returns 'running' if system booted clean, or 'degraded' if services failed
+      ansible.builtin.command: systemctl is-system-running
+      # Captures the output of systemctl command into 'system_status'
+      register: system_status
+      # Maximum number of retry attempts allowed for the check condition
+      retries: 5
+      # Time to wait (in seconds) between each retry attempt
+      delay: 10
+      # Retry loop condition: succeeds only when stdout matches the string "running"
+      until: system_status.stdout == "running"
+      # Tells Ansible this read-only status command never alters the remote host's state
+      changed_when: false
